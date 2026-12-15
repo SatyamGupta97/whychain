@@ -37,7 +37,8 @@ report page                       <---   SQLite keeps each session
 cd backend
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-export GEMINI_API_KEY=...        # optional; without it the offline grader is used
+cp .env.example .env             # then put your Gemini key in .env (optional:
+                                 # without it the offline keyword grader is used)
 uvicorn app.main:app --port 8000
 ```
 

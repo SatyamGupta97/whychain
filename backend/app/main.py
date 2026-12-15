@@ -14,6 +14,7 @@ import uuid
 from collections import defaultdict
 from pathlib import Path
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -24,6 +25,9 @@ from .judge import GeminiJudge, Judge, KeywordJudge
 from .store import SessionStore
 
 logging.basicConfig(level=logging.INFO)
+# backend/.env holds GEMINI_API_KEY locally; it is gitignored. Real environment
+# variables (e.g. on the host you deploy to) win over the file.
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
 MAX_ANSWER_CHARS = 2000  # a long spoken answer is ~300 words; cap what reaches the model
