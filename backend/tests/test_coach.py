@@ -98,6 +98,19 @@ def test_i_dont_know_breaks_the_chain_without_calling_the_grader():
     assert session.chains[0].turns[0].verdict == "dont_know"
 
 
+import pytest
+
+
+@pytest.mark.parametrize("said", ["i do not know", "I don't remember", "dont know", "pata nahi yaar", "no idea"])
+def test_spoken_variants_of_i_dont_know_are_recognised(said):
+    # Speech recognition writes "do not" in full as often as "don't".
+    session = _session("os-deadlock", "cn-dns")
+    judge = ScriptedJudge()
+    handle_answer(session, said, judge)
+    assert judge.calls == 0
+    assert session.chains[0].turns[0].verdict == "dont_know"
+
+
 def test_repeat_says_the_same_prompt_and_records_nothing():
     session = _session("os-deadlock")
     reply = handle_answer(session, "can you repeat", ScriptedJudge())

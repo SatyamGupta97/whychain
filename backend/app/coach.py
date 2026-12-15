@@ -28,7 +28,9 @@ DEFAULT_CHAINS = 3
 # plain lowercase-ish text, so simple patterns are enough here.
 _REPEAT = re.compile(r"\b(repeat|say (that|it) again|come again|pardon)\b")
 _SKIP = re.compile(r"\b(skip|next question|pass)\b")
-_DONT_KNOW = re.compile(r"\b(i don'?t know|dont know|no idea|not sure|pata nahi|no clue)\b")
+_DONT_KNOW = re.compile(
+    r"\b(i )?(don'?t|do not) (know|remember)\b|\b(no idea|not sure|pata nahi|no clue)\b"
+)
 # Only treat the whole answer as an intent when it is short; a long answer that
 # happens to contain "pass" (e.g. "messages pass through the router") is an answer.
 _INTENT_MAX_WORDS = 6
@@ -106,8 +108,9 @@ def start_session(session_id: str, subjects: list[str] | None = None,
     question_ids = pick_questions(subjects, chains, rng or random.Random())
     session = Session(id=session_id, question_ids=question_ids)
     opening = _open_chain(session)
+    count = len(question_ids)
     intro = (
-        f"Hi! I'll ask you {len(question_ids)} questions, and after each answer I'll keep asking why, "
+        f"Hi! I'll ask you {count} question{'s' if count != 1 else ''}, and after each answer I'll keep asking why, "
         "until we find the point where your explanation runs out. "
         "Say 'I don't know' whenever you're stuck, that's useful too. "
     )

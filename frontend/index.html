@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WhyChain: viva practice that keeps asking why</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <h1>WhyChain</h1>
+      <p class="tagline">Answer out loud. It keeps asking <em>why</em> until your explanation runs out, then shows you exactly where that was.</p>
+    </header>
+
+    <section id="setup" class="card">
+      <p>Pick subjects, then press start. Answer by speaking; a pause of about 3 seconds ends your answer.</p>
+      <div class="subjects">
+        <label><input type="checkbox" name="subject" value="OS" checked> OS</label>
+        <label><input type="checkbox" name="subject" value="DBMS" checked> DBMS</label>
+        <label><input type="checkbox" name="subject" value="CN" checked> CN</label>
+      </div>
+      <button id="start" class="primary">Start viva</button>
+      <p id="unsupported" class="warn" hidden>
+        This browser can't do speech recognition. Please open this page in Chrome or Edge on a laptop or Android phone.
+      </p>
+      <p class="hint">Uses your microphone through the browser's built-in speech recognition. Works best in Chrome, in a quiet room.</p>
+    </section>
+
+    <section id="session" class="card" hidden>
+      <div class="status-row">
+        <span id="progress"></span>
+        <span id="state" class="state">Ready</span>
+      </div>
+      <div id="live" class="live" aria-live="polite"></div>
+      <div class="controls">
+        <button id="done-answering">I'm done answering</button>
+        <button id="repeat">Repeat question</button>
+        <button id="tap-to-answer" class="primary" hidden>Tap to answer</button>
+        <button id="end" class="quiet">End and see report</button>
+      </div>
+      <ol id="log" class="log"></ol>
+    </section>
+
+    <footer>
+      <span id="grader"></span>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
