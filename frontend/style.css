@@ -52,3 +52,5 @@ details { margin-top: 10px; }
 
 footer { color: var(--muted); font-size: 13px; text-align: center; }
 .debug { margin-top: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+.meter { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: -4px 0 12px; }
+.meter span { display: block; height: 100%; width: 0; background: var(--good); transition: width 80ms linear; }

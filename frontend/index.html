@@ -22,9 +22,9 @@
       </div>
       <button id="start" class="primary">Start viva</button>
       <p id="unsupported" class="warn" hidden>
-        This browser can't do speech recognition. Please open this page in Chrome or Edge on a laptop or Android phone.
+        This browser can't record audio. Please use a recent Chrome, Edge, Safari or Firefox.
       </p>
-      <p class="hint">Uses your microphone through the browser's built-in speech recognition. Works best in Chrome, in a quiet room.</p>
+      <p class="hint">Your answer is recorded and transcribed when you stop talking. Works best in a quiet room, with headphones or the volume low enough that the mic doesn't pick up the coach.</p>
     </section>
 
     <section id="session" class="card" hidden>
@@ -33,6 +33,7 @@
         <span id="state" class="state">Ready</span>
       </div>
       <div id="live" class="live" aria-live="polite"></div>
+      <div class="meter" title="Microphone level"><span id="meter-fill"></span></div>
       <div class="controls">
         <button id="done-answering">I'm done answering</button>
         <button id="repeat">Repeat question</button>

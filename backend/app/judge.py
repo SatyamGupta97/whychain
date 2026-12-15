@@ -94,7 +94,18 @@ class _GeminiVerdict(BaseModel):
     explanation: str = Field(description="If partial or wrong: at most two short spoken sentences giving the correct idea. Otherwise empty.")
 
 
-_PROMPT = """You are grading one answer in a spoken CS viva for a placement candidate.
+class _AudioVerdict(_GeminiVerdict):
+    transcript: str = Field(description="Exactly what the candidate said. Empty if there is no intelligible speech.")
+
+
+_GRADING = """Grade it:
+- solid: the substance is correct and it covers the central key points (paraphrase is fine; it does not need every detail).
+- partial: some of it is right, but a central key point is missing or vague.
+- wrong: incorrect, off-topic, or only restates the question.
+
+Everything you write except the transcript will be spoken aloud: plain sentences, no markdown, no lists, no symbols."""
+
+_TEXT_PROMPT = """You are grading one answer in a spoken CS viva for a placement candidate.
 
 Question: {prompt}
 Key points a correct answer must contain:
@@ -103,12 +114,19 @@ Key points a correct answer must contain:
 Candidate's answer (transcribed from speech, so expect recognition errors and loose grammar; judge the idea, not the wording):
 \"\"\"{answer}\"\"\"
 
-Grade it:
-- solid: the substance is correct and it covers the central key points (paraphrase is fine; it does not need every detail).
-- partial: some of it is right, but a central key point is missing or vague.
-- wrong: incorrect, off-topic, or only restates the question.
+""" + _GRADING
 
-Everything you write will be spoken aloud: plain sentences, no markdown, no lists, no symbols."""
+_AUDIO_PROMPT = """You are grading one answer in a spoken CS viva for a placement candidate. The attached recording is the candidate's answer.
+
+Question: {prompt}
+Key points a correct answer must contain:
+{points}
+
+First transcribe the recording exactly. The candidate may speak Indian English or mix in Hindi; write Hindi words in Latin script (for example "pata nahi"). Spell technical terms the usual way (TLB, ACID, B+ tree, mutex, TCP, UDP, DNS, QUIC, TTL). Do not correct or add to what they said. If there is no intelligible speech, return an empty transcript.
+
+Then grade what they said; judge the idea, not the wording.
+
+""" + _GRADING
 
 
 class GeminiJudge:
@@ -122,32 +140,76 @@ class GeminiJudge:
     def grade(self, question: Question, level: int, prompt: str, answer: str) -> Verdict:
         points = question.levels[level].key_points
         try:
-            parsed = self._ask(prompt, points, answer)
+            parsed = self._ask(_TEXT_PROMPT.format(prompt=prompt, points=_bullets(points), answer=answer), _GeminiVerdict)
         except Exception:  # network, quota, bad JSON: keep the session alive
             log.exception("Gemini grading failed; using the keyword grader for this answer")
             return self._fallback.grade(question, level, prompt, answer)
-        return Verdict(
-            verdict=parsed.verdict,
-            missing=[m for m in parsed.missing if m in points] or ([] if parsed.verdict == "solid" else list(points)),
-            nudge=parsed.nudge.strip(),
-            explanation=parsed.explanation.strip(),
+        return _to_verdict(parsed, points)
+
+    def grade_audio(self, question: Question, level: int, prompt: str,
+                    audio: bytes, mime_type: str) -> tuple[str, Verdict]:
+        """Transcribe and grade a recorded answer in one model call.
+
+        One call instead of transcribe-then-grade roughly halves the wait after
+        each answer. Raises on failure: without a transcript there is nothing
+        for the offline grader to work with, so the caller asks again.
+        """
+        from google.genai import types
+
+        points = question.levels[level].key_points
+        parsed = self._ask(
+            [types.Part.from_bytes(data=audio, mime_type=mime_type),
+             _AUDIO_PROMPT.format(prompt=prompt, points=_bullets(points))],
+            _AudioVerdict,
         )
+        return parsed.transcript.strip(), _to_verdict(parsed, points)
 
     def explain(self, question: Question, level: int) -> str:
         return self._fallback.explain(question, level)
 
-    def _ask(self, prompt: str, points: tuple[str, ...], answer: str) -> _GeminiVerdict:
+    def _ask(self, contents, schema: type[_GeminiVerdict]) -> _GeminiVerdict:
         from google.genai import types
 
         response = self._client.models.generate_content(
             model=self._model,
-            contents=_PROMPT.format(prompt=prompt, points="\n".join(f"- {p}" for p in points), answer=answer),
+            contents=contents,
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
-                response_schema=_GeminiVerdict,
+                response_schema=schema,
                 temperature=0.2,
+                # Measured on the free tier: low thinking answered in 3.6 to 5.6 s,
+                # the default took 4.8 to 16.9 s for the same audio.
+                thinking_config=types.ThinkingConfig(thinking_level="low"),
             ),
         )
-        if isinstance(response.parsed, _GeminiVerdict):
+        if isinstance(response.parsed, schema):
             return response.parsed
-        return _GeminiVerdict.model_validate(json.loads(response.text))
+        return schema.model_validate(json.loads(response.text))
+
+
+class PrecomputedJudge:
+    """Hands the coach a verdict that was already made (e.g. together with the
+    transcript in one audio call), so the coach's rules still decide the flow."""
+
+    def __init__(self, verdict: Verdict, fallback: Judge):
+        self._verdict = verdict
+        self._fallback = fallback
+
+    def grade(self, question: Question, level: int, prompt: str, answer: str) -> Verdict:
+        return self._verdict
+
+    def explain(self, question: Question, level: int) -> str:
+        return self._fallback.explain(question, level)
+
+
+def _bullets(points: tuple[str, ...]) -> str:
+    return "\n".join(f"- {p}" for p in points)
+
+
+def _to_verdict(parsed: _GeminiVerdict, points: tuple[str, ...]) -> Verdict:
+    return Verdict(
+        verdict=parsed.verdict,
+        missing=[m for m in parsed.missing if m in points] or ([] if parsed.verdict == "solid" else list(points)),
+        nudge=parsed.nudge.strip(),
+        explanation=parsed.explanation.strip(),
+    )

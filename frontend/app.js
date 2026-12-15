@@ -1,18 +1,25 @@
-// Voice loop: speak the coach's line, then listen for one answer, send it, repeat.
-// The browser does both directions: speechSynthesis talks, SpeechRecognition listens.
-// We never listen while speaking, so the coach's own voice is not transcribed.
+// Voice loop: speak the coach's line, record one answer, upload it, repeat.
+//
+// Speaking uses the browser's speechSynthesis. Listening does NOT use the
+// browser's SpeechRecognition: in testing, Chrome's recognizer kept stopping a
+// moment after it started. Instead we record raw audio from the microphone,
+// decide when the answer is over by watching the volume, and upload a WAV file
+// that the backend transcribes with Gemini.
+//
+// We never record while the coach is speaking, so its own voice isn't captured.
 
-const SILENCE_MS = 3000;      // a pause this long ends the answer
-const MAX_EMPTY_TURNS = 2;    // after this many silent turns, stop and wait for a tap
+const SILENCE_MS = 3000;        // this much quiet after speech ends the answer
+const LISTEN_WINDOW_MS = 12000; // give up if no speech starts within this time
+const MAX_ANSWER_MS = 90000;    // hard cap on one answer
+const MAX_EMPTY_TURNS = 2;      // after this many silent turns, pause until a tap
+const TARGET_RATE = 16000;      // speech models need no more than 16 kHz mono
 
-const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
 const $ = (id) => document.getElementById(id);
 
 let sessionId = null;
-let recognizer = null;
 let finished = false;
 let emptyTurns = 0;
-let submitNow = null; // set while listening; calling it ends the answer early
+let submitNow = null; // set while recording; calling it ends the answer early
 
 // ---------- speaking ----------
 
@@ -35,97 +42,120 @@ function speak(text) {
     const u = new SpeechSynthesisUtterance(sentence.trim());
     if (voice) u.voice = voice;
     u.lang = voice ? voice.lang : "en-IN";
-    u.rate = 1.0;
     const guard = setTimeout(resolve, 2000 + sentence.length * 90);
     u.onend = u.onerror = () => { clearTimeout(guard); resolve(); };
     speechSynthesis.speak(u);
   })), Promise.resolve());
 }
 
-// ---------- listening ----------
+// ---------- the microphone ----------
 
-const LISTEN_WINDOW_MS = 12000; // how long to wait for the first word before giving up
-const FATAL_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture"]);
+let audioCtx = null;
+let onAudio = null; // receives each block of samples while recording
 
-// Chrome's recognizer often ends by itself a moment after starting ("no-speech",
-// "network", or no reason at all). If that happens before the user has said
-// anything, start a fresh recognizer and keep waiting, up to LISTEN_WINDOW_MS.
-function listen() {
+// Opened once, on the Start click (browsers only allow audio after a user gesture).
+async function openMic() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  audioCtx = new AudioContext();
+  await audioCtx.resume();
+  const source = audioCtx.createMediaStreamSource(stream);
+  // ScriptProcessorNode is deprecated but works in every browser without a
+  // separate worklet file; 4096 samples is about 85 ms at 48 kHz.
+  const processor = audioCtx.createScriptProcessor(4096, 1, 1);
+  processor.onaudioprocess = (e) => { if (onAudio) onAudio(e.inputBuffer.getChannelData(0)); };
+  source.connect(processor);
+  processor.connect(audioCtx.destination); // Chrome only runs the processor when it is connected
+}
+
+function rms(samples) {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
+
+// Records one answer. Resolves with { wav } (a Blob, or null if nobody spoke)
+// or { override } when a button answered instead ("repeat").
+function record() {
   return new Promise((resolve) => {
     const startedAt = Date.now();
-    let finalText = "";
-    let interimText = "";
-    let silenceTimer = null;
+    const chunks = [];
+    let noiseFloor = 0;
+    let speechChunk = -1; // index of the first loud chunk
+    let lastLoudAt = 0;
     let settled = false;
-    let restarts = 0;
 
-    // `override` lets a button answer for the user (e.g. "repeat").
     const finish = (override) => {
       if (settled) return;
       settled = true;
-      clearTimeout(silenceTimer);
+      onAudio = null;
       submitNow = null;
-      try { recognizer.stop(); } catch (_) {}
-      // Words still marked "interim" are part of the answer too: the silence
-      // timer can fire before Chrome has finalised the last phrase.
-      const heard = (finalText + interimText).trim();
-      debug(`answer ${heard ? `"${heard.slice(0, 40)}"` : "(empty)"} after ${Date.now() - startedAt}ms, restarts=${restarts}`);
-      resolve(typeof override === "string" ? override : heard);
+      meter(0);
+      if (typeof override === "string") return resolve({ override });
+      if (speechChunk < 0) {
+        debug(`no speech heard in ${Date.now() - startedAt} ms (noise floor ${noiseFloor.toFixed(3)})`);
+        return resolve({ wav: null });
+      }
+      // Keep ~0.5 s before the first loud chunk so the first word isn't clipped.
+      const kept = chunks.slice(Math.max(0, speechChunk - 6));
+      const wav = encodeWav(kept, audioCtx.sampleRate);
+      debug(`recorded ${((Date.now() - startedAt) / 1000).toFixed(1)} s, uploading ${(wav.size / 1024).toFixed(0)} KB`);
+      resolve({ wav });
     };
     submitNow = finish;
 
-    const startRecognizer = () => {
-      recognizer = new Recognition();
-      recognizer.lang = "en-IN";
-      recognizer.continuous = true;      // keep listening through short pauses
-      recognizer.interimResults = true;  // show words as they are recognised
-
-      recognizer.onresult = (event) => {
-        interimText = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const piece = event.results[i][0].transcript;
-          if (event.results[i].isFinal) finalText += piece + " ";
-          else interimText += piece;
-        }
-        $("live").textContent = (finalText + interimText).trim();
-        clearTimeout(silenceTimer);
-        silenceTimer = setTimeout(finish, SILENCE_MS);
-      };
-      recognizer.onerror = (e) => {
-        debug(`recognizer error: ${e.error}`);
-        if (FATAL_ERRORS.has(e.error)) {
-          alert("Chrome can't use the microphone (" + e.error + "). Allow the microphone for this site and reload.");
-          finish();
-        }
-        // Other errors (no-speech, network, aborted) are followed by onend.
-      };
-      recognizer.onend = () => {
-        if (settled) return;
-        const heardSomething = (finalText + interimText).trim().length > 0;
-        if (heardSomething) {
-          // Ended mid-answer: keep what we have and let the silence timer, or
-          // this, close the answer.
-          finish();
-        } else if (Date.now() - startedAt < LISTEN_WINDOW_MS) {
-          restarts += 1;
-          debug(`recognizer ended early, restarting (${restarts})`);
-          setTimeout(() => { if (!settled) startRecognizer(); }, 250);
-        } else {
-          finish();
-        }
-      };
-      recognizer.start();
+    onAudio = (block) => {
+      chunks.push(new Float32Array(block));
+      const level = rms(block);
+      const now = Date.now();
+      // The first ~300 ms tell us how loud the room is when nobody is talking.
+      if (now - startedAt < 300) { noiseFloor = Math.max(noiseFloor, level); return; }
+      const threshold = Math.min(0.05, Math.max(0.012, noiseFloor * 2.5));
+      meter(level / threshold);
+      if (level > threshold) {
+        if (speechChunk < 0) speechChunk = chunks.length - 1;
+        lastLoudAt = now;
+      }
+      if (speechChunk < 0 && now - startedAt > LISTEN_WINDOW_MS) return finish();
+      if (speechChunk >= 0 && now - lastLoudAt > SILENCE_MS) return finish();
+      if (now - startedAt > MAX_ANSWER_MS) return finish();
     };
 
-    $("live").textContent = "";
+    $("live").textContent = "Listening… answer out loud";
     setState("Listening");
-    startRecognizer();
   });
 }
 
-function debug(message) {
-  console.log("[whychain]", message);
-  $("debug").textContent = message;
+// Float32 blocks at the mic's rate -> 16 kHz mono 16-bit WAV.
+function encodeWav(chunks, inputRate) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const input = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) { input.set(c, offset); offset += c.length; }
+
+  const ratio = inputRate / TARGET_RATE;
+  const outLength = Math.floor(total / ratio);
+  const buffer = new ArrayBuffer(44 + outLength * 2);
+  const view = new DataView(buffer);
+  const writeStr = (pos, s) => [...s].forEach((ch, i) => view.setUint8(pos + i, ch.charCodeAt(0)));
+
+  writeStr(0, "RIFF"); view.setUint32(4, 36 + outLength * 2, true); writeStr(8, "WAVE");
+  writeStr(12, "fmt "); view.setUint32(16, 16, true); view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); view.setUint32(24, TARGET_RATE, true);              // mono, rate
+  view.setUint32(28, TARGET_RATE * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  writeStr(36, "data"); view.setUint32(40, outLength * 2, true);
+
+  // Downsample by averaging each window of input samples.
+  for (let i = 0; i < outLength; i++) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(total, Math.floor((i + 1) * ratio));
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += input[j];
+    const sample = Math.max(-1, Math.min(1, sum / Math.max(1, end - start)));
+    view.setInt16(44 + i * 2, sample < 0 ? sample * 0x8000 : sample * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: "audio/wav" });
 }
 
 // ---------- the conversation loop ----------
@@ -134,25 +164,33 @@ async function turn(say) {
   addLog("coach", say);
   await speak(say);
   if (finished) return;
-  // Let the last syllable leave the speakers before the mic opens, so the
-  // coach doesn't hear itself.
+  // Let the last syllable leave the speakers before recording starts.
   await new Promise((r) => setTimeout(r, 400));
 
-  const answer = await listen();
-  if (!answer) {
+  const recorded = await record();
+  if (finished) return;
+  let reply;
+
+  if (recorded.override) {
+    addLog("you", recorded.override);
+    reply = await sendText(recorded.override);
+  } else if (!recorded.wav) {
     emptyTurns += 1;
     if (emptyTurns >= MAX_EMPTY_TURNS) {
       setState("Paused");
+      $("live").textContent = "Didn't hear anything. Check your mic, then tap to answer.";
       $("tap-to-answer").hidden = false;
       return;
     }
+    reply = await sendText("");
   } else {
     emptyTurns = 0;
-    addLog("you", answer);
+    setState("Transcribing");
+    $("live").textContent = "Got it, checking your answer…";
+    reply = await sendAudio(recorded.wav);
+    addLog("you", reply.transcript || "(couldn't make out any words)");
   }
 
-  setState("Thinking");
-  const reply = await api(`/api/sessions/${sessionId}/answer`, { transcript: answer });
   showProgress(reply.progress);
   if (reply.done) {
     finished = true;
@@ -165,9 +203,17 @@ async function turn(say) {
 }
 
 async function start() {
-  const subjects = [...document.querySelectorAll("input[name=subject]:checked")].map((el) => el.value);
   $("start").disabled = true;
-  const started = await api("/api/sessions", { subjects });
+  try {
+    await openMic();
+  } catch (err) {
+    $("start").disabled = false;
+    alert("WhyChain needs your microphone. Allow it for this site (and for Chrome in System Settings > Privacy > Microphone), then try again.");
+    debug(`mic error: ${err.name}`);
+    return;
+  }
+  const subjects = [...document.querySelectorAll("input[name=subject]:checked")].map((el) => el.value);
+  const started = await postJson("/api/sessions", { subjects });
   sessionId = started.session_id;
   $("setup").hidden = true;
   $("session").hidden = false;
@@ -175,9 +221,24 @@ async function start() {
   turn(started.say);
 }
 
-// ---------- helpers ----------
+// ---------- talking to the backend ----------
 
-async function api(path, body) {
+function sendText(transcript) {
+  return postJson(`/api/sessions/${sessionId}/answer`, { transcript });
+}
+
+async function sendAudio(wav) {
+  const form = new FormData();
+  form.append("audio", wav, "answer.wav");
+  const response = await fetch(`/api/sessions/${sessionId}/answer-audio`, { method: "POST", body: form });
+  if (response.ok) return response.json();
+  // Transcription failed or the recording was rejected: ask the same question again.
+  debug(`upload failed: ${response.status}`);
+  const reply = await sendText("");
+  return { ...reply, transcript: "" };
+}
+
+async function postJson(path, body) {
   const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -190,7 +251,18 @@ async function api(path, body) {
   return response.json();
 }
 
+// ---------- helpers ----------
+
 function setState(text) { $("state").textContent = text; }
+
+function meter(fraction) {
+  $("meter-fill").style.width = `${Math.min(100, Math.round(fraction * 60))}%`;
+}
+
+function debug(message) {
+  console.log("[whychain]", message);
+  $("debug").textContent = message;
+}
 
 function showProgress(p) {
   $("progress").textContent = `Question ${p.question} of ${p.of} · ${p.topic} · depth ${p.level}/${p.max_level}`;
@@ -205,7 +277,7 @@ function addLog(who, text) {
 
 // ---------- wiring ----------
 
-if (!Recognition || !window.speechSynthesis) {
+if (!navigator.mediaDevices || !window.speechSynthesis || !window.AudioContext) {
   $("unsupported").hidden = false;
   $("start").disabled = true;
 }
@@ -217,14 +289,21 @@ $("repeat").onclick = () => submitNow && submitNow("repeat");
 $("tap-to-answer").onclick = async () => {
   $("tap-to-answer").hidden = true;
   emptyTurns = 0;
-  const reply = await api(`/api/sessions/${sessionId}/answer`, { transcript: "repeat" });
+  const reply = await sendText("repeat");
   turn(reply.say);
 };
 $("end").onclick = () => {
   finished = true;
   speechSynthesis.cancel();
-  if (recognizer) recognizer.abort();
+  if (submitNow) submitNow("");
   location.href = `/report/${sessionId}`;
 };
 
-fetch("/api/config").then((r) => r.json()).then((c) => { $("grader").textContent = `Grader: ${c.grader}`; });
+fetch("/api/config").then((r) => r.json()).then((c) => {
+  $("grader").textContent = `Grader: ${c.grader}`;
+  if (!c.voice) {
+    $("unsupported").textContent = "Voice answers need a Gemini key: add GEMINI_API_KEY to backend/.env and restart the server.";
+    $("unsupported").hidden = false;
+    $("start").disabled = true;
+  }
+});
