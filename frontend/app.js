@@ -26,7 +26,8 @@ function pickVoice() {
 // Chrome can cut off long utterances and sometimes never fires `onend`,
 // so we speak sentence by sentence with a timeout per sentence.
 function speak(text) {
-  speechSynthesis.cancel();
+  // Calling cancel() right before speak() can make Chrome drop the new utterance.
+  if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
   const sentences = text.match(/[^.?!]+[.?!]*/g) || [text];
   const voice = pickVoice();
   setState("Speaking");
@@ -43,16 +44,20 @@ function speak(text) {
 
 // ---------- listening ----------
 
+const LISTEN_WINDOW_MS = 12000; // how long to wait for the first word before giving up
+const FATAL_ERRORS = new Set(["not-allowed", "service-not-allowed", "audio-capture"]);
+
+// Chrome's recognizer often ends by itself a moment after starting ("no-speech",
+// "network", or no reason at all). If that happens before the user has said
+// anything, start a fresh recognizer and keep waiting, up to LISTEN_WINDOW_MS.
 function listen() {
   return new Promise((resolve) => {
+    const startedAt = Date.now();
     let finalText = "";
+    let interimText = "";
     let silenceTimer = null;
     let settled = false;
-
-    recognizer = new Recognition();
-    recognizer.lang = "en-IN";
-    recognizer.continuous = true;      // keep listening through short pauses
-    recognizer.interimResults = true;  // show words as they are recognised
+    let restarts = 0;
 
     // `override` lets a button answer for the user (e.g. "repeat").
     const finish = (override) => {
@@ -61,34 +66,66 @@ function listen() {
       clearTimeout(silenceTimer);
       submitNow = null;
       try { recognizer.stop(); } catch (_) {}
-      resolve(typeof override === "string" ? override : finalText.trim());
+      // Words still marked "interim" are part of the answer too: the silence
+      // timer can fire before Chrome has finalised the last phrase.
+      const heard = (finalText + interimText).trim();
+      debug(`answer ${heard ? `"${heard.slice(0, 40)}"` : "(empty)"} after ${Date.now() - startedAt}ms, restarts=${restarts}`);
+      resolve(typeof override === "string" ? override : heard);
     };
     submitNow = finish;
 
-    recognizer.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const piece = event.results[i][0].transcript;
-        if (event.results[i].isFinal) finalText += piece + " ";
-        else interim += piece;
-      }
-      $("live").textContent = (finalText + interim).trim();
-      clearTimeout(silenceTimer);
-      silenceTimer = setTimeout(finish, SILENCE_MS);
-    };
-    // Chrome ends recognition by itself after long silence or a network blip.
-    recognizer.onend = () => finish();
-    recognizer.onerror = (e) => {
-      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-        alert("Microphone permission was denied. Allow the microphone for this site and reload.");
-      }
-      finish();
+    const startRecognizer = () => {
+      recognizer = new Recognition();
+      recognizer.lang = "en-IN";
+      recognizer.continuous = true;      // keep listening through short pauses
+      recognizer.interimResults = true;  // show words as they are recognised
+
+      recognizer.onresult = (event) => {
+        interimText = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const piece = event.results[i][0].transcript;
+          if (event.results[i].isFinal) finalText += piece + " ";
+          else interimText += piece;
+        }
+        $("live").textContent = (finalText + interimText).trim();
+        clearTimeout(silenceTimer);
+        silenceTimer = setTimeout(finish, SILENCE_MS);
+      };
+      recognizer.onerror = (e) => {
+        debug(`recognizer error: ${e.error}`);
+        if (FATAL_ERRORS.has(e.error)) {
+          alert("Chrome can't use the microphone (" + e.error + "). Allow the microphone for this site and reload.");
+          finish();
+        }
+        // Other errors (no-speech, network, aborted) are followed by onend.
+      };
+      recognizer.onend = () => {
+        if (settled) return;
+        const heardSomething = (finalText + interimText).trim().length > 0;
+        if (heardSomething) {
+          // Ended mid-answer: keep what we have and let the silence timer, or
+          // this, close the answer.
+          finish();
+        } else if (Date.now() - startedAt < LISTEN_WINDOW_MS) {
+          restarts += 1;
+          debug(`recognizer ended early, restarting (${restarts})`);
+          setTimeout(() => { if (!settled) startRecognizer(); }, 250);
+        } else {
+          finish();
+        }
+      };
+      recognizer.start();
     };
 
     $("live").textContent = "";
     setState("Listening");
-    recognizer.start();
+    startRecognizer();
   });
+}
+
+function debug(message) {
+  console.log("[whychain]", message);
+  $("debug").textContent = message;
 }
 
 // ---------- the conversation loop ----------
@@ -97,6 +134,9 @@ async function turn(say) {
   addLog("coach", say);
   await speak(say);
   if (finished) return;
+  // Let the last syllable leave the speakers before the mic opens, so the
+  // coach doesn't hear itself.
+  await new Promise((r) => setTimeout(r, 400));
 
   const answer = await listen();
   if (!answer) {

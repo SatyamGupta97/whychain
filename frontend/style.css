@@ -51,3 +51,4 @@ details { margin-top: 10px; }
 .a { margin: 0 0 6px; color: var(--muted); }
 
 footer { color: var(--muted); font-size: 13px; text-align: center; }
+.debug { margin-top: 6px; font-family: ui-monospace, monospace; font-size: 12px; }
